@@ -1,0 +1,7 @@
+[user]
+	name = Lucas Nguyen
+	email = reviviscent50@gmail.com
+[core]
+	editor = nvim
+[init]
+	defaultBranch = main

@@ -1,0 +1,234 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# Pure Bash HTML AST Compiler & Decompiler
+# Usage:
+#   HTML to AST:  cat file.html | ./ast_tool.sh --to-ast
+#   AST to HTML:  cat ast.json  | ./ast_tool.sh --to-html
+# ==============================================================================
+
+declare -r VOID_TAGS="^(IMG|BR|HR|INPUT|META|LINK|SOURCE|EMBED)$"
+
+# Globals for the HTML-to-AST encoding state
+declare -a node_types=()    
+declare -a node_names=()    
+declare -a node_vals=()     
+declare -a node_depths=()   
+declare -i total_nodes=0
+
+# --- 1. HTML to AST Tokenizer ---
+tokenize_html() {
+    local -i current_depth=0
+    while IFS= read -r -d '>' chunk; do
+        [[ -z "$chunk" ]] && continue
+        local text_part="${chunk%%<*}"
+        local tag_part="${chunk#*<}"
+
+        if [[ -n "$text_part" && "$text_part" =~ [^[:space:]] ]]; then
+            text_part="${text_part//\\/\\\\}" 
+            text_part="${text_part//\"/\\\"}" 
+            text_part="${text_part//[[:space:]]/ }" 
+            
+            node_types+=("text")
+            node_names+=("")
+            node_vals+=("$text_part")
+            node_depths+=("$current_depth")
+            total_nodes=$((total_nodes + 1))
+        fi
+
+        if [[ "$chunk" == *"<"* ]]; then
+            [[ "$tag_part" =~ ^\! || "$tag_part" =~ ^SCRIPT || "$tag_part" =~ ^STYLE ]] && continue
+            if [[ "$tag_part" =~ ^/ ]]; then
+                current_depth=$((current_depth - 1))
+                (( current_depth < 0 )) && current_depth=0
+                continue
+            fi
+
+            local tag_raw=$(echo "${tag_part%% *}" | tr '[:upper:]' '[:lower:]')
+            local tag_name="${tag_raw%/}"
+            local attr_meta=""
+            if [[ "$tag_part" =~ class=\"([^\"]+)\" || "$tag_part" =~ class=\'([^\']+)\' ]]; then
+                attr_meta="${BASH_REMATCH[1]}"
+            fi
+
+            node_types+=("tag")
+            node_names+=("$tag_name")
+            node_vals+=("$attr_meta")
+            node_depths+=("$current_depth")
+            total_nodes=$((total_nodes + 1))
+
+            if [[ ! "$tag_name" =~ $VOID_TAGS && "$tag_part" != */ ]]; then
+                current_depth=$((current_depth + 1))
+            fi
+        fi
+    done
+}
+
+# --- 2. HTML to AST Compiler Node Builder ---
+build_json_ast_node() {
+    local -i index=$1
+    local type="${node_types[$index]}"
+    local name="${node_names[$index]}"
+    local val="${node_vals[$index]}"
+    local -i depth="${node_depths[$index]}"
+    
+    if [[ "$type" == "text" ]]; then
+        echo -n "{\"type\":\"text\",\"value\":\"$val\"}"
+    else
+        echo -n "{\"type\":\"element\",\"tag\":\"$name\""
+        if [[ -n "$val" ]]; then
+            echo -n ",\"attributes\":{\"class\":\"$val\"}"
+        fi
+        
+        echo -n ",\"children\":["
+        local -i next_idx=$((index + 1))
+        local -i comma=0
+        
+        while (( next_idx < total_nodes )); do
+            local next_depth=${node_depths[$next_idx]}
+            (( next_depth <= depth )) && break
+            if (( next_depth == depth + 1 )); then
+                (( comma == 1 )) && echo -n ","
+                build_json_ast_node $next_idx
+                comma=1
+            fi
+            next_idx=$((next_idx + 1))
+        done
+        echo -n "]}"
+    fi
+}
+
+html_to_ast() {
+    tokenize_html
+    if (( total_nodes == 0 )); then
+        echo "{\"type\":\"root\",\"children\":[]}"
+        return
+    fi
+    echo -n "{\"type\":\"root\",\"children\":["
+    local -i first=1
+    for (( i=0; i<total_nodes; i++ )); do
+        if (( node_depths[i] == 0 )); then
+            (( first == 0 )) && echo -n ","
+            build_json_ast_node $i
+            first=0
+        fi
+    done
+    echo "]}"
+}
+
+# --- 3. AST to HTML Decompiler Engine ---
+ast_to_html() {
+    local json
+    json=$(cat) 
+    
+    local -i pos=0
+    local -i len=${#json}
+
+    parse_node() {
+        local type="" tag="" value="" classes=""
+        
+        while (( pos < len )); do
+            local char="${json:$pos:1}"
+            pos=$((pos + 1))
+
+            if [[ "$char" == "}" ]]; then
+                break
+            fi
+
+            if [[ "$char" == '"' ]]; then
+                local str=""
+                while (( pos < len )); do
+                    local next_c="${json:$pos:1}"
+                    pos=$((pos + 1))
+                    if [[ "$next_c" == '"' ]]; then break; fi
+                    str+="$next_c"
+                done
+
+                case "$str" in
+                    "text"|"element"|"root") type="$str" ;;
+                    "tag") 
+                        while [[ "${json:$pos:1}" != '"' ]]; do pos=$((pos + 1)); done
+                        pos=$((pos + 1))
+                        tag=""
+                        while [[ "${json:$pos:1}" != '"' ]]; do tag+="${json:$pos:1}"; pos=$((pos + 1)); done
+                        pos=$((pos + 1))
+                        ;;
+                    "value")
+                        while [[ "${json:$pos:1}" != '"' ]]; do pos=$((pos + 1)); done
+                        pos=$((pos + 1))
+                        value=""
+                        while [[ "${json:$pos:1}" != '"' ]]; do value+="${json:$pos:1}"; pos=$((pos + 1)); done
+                        pos=$((pos + 1))
+                        ;;
+                    "class")
+                        while [[ "${json:$pos:1}" != '"' ]]; do pos=$((pos + 1)); done
+                        pos=$((pos + 1))
+                        classes=""
+                        while [[ "${json:$pos:1}" != '"' ]]; do classes+="${json:$pos:1}"; pos=$((pos + 1)); done
+                        pos=$((pos + 1))
+                        ;;
+                    "children")
+                        while [[ "${json:$pos:1}" != "[" ]]; do pos=$((pos + 1)); done
+                        pos=$((pos + 1))
+
+                        if [[ "$type" == "element" && -n "$tag" ]]; then
+                            local attrs=""
+                            [[ -n "$classes" ]] && attrs=" class=\"$classes\""
+                            
+                            if [[ "$tag" =~ $VOID_TAGS ]]; then
+                                echo -n "<$tag$attrs />"
+                            else
+                                echo -n "<$tag$attrs>"
+                            fi
+                        fi
+
+                        while (( pos < len )); do
+                            local child_c="${json:$pos:1}"
+                            if [[ "$child_c" == "]" ]]; then
+                                pos=$((pos + 1))
+                                break
+                            elif [[ "$child_c" == "{" ]]; then
+                                pos=$((pos + 1))
+                                parse_node 
+                            else
+                                pos=$((pos + 1))
+                            fi
+                        done
+
+                        if [[ "$type" == "element" && -n "$tag" && ! "$tag" =~ $VOID_TAGS ]]; then
+                            echo -n "</$tag>"
+                        fi
+                        ;;
+                esac
+            fi
+        done
+
+        if [[ "$type" == "text" ]]; then
+            echo -n "$value"
+        fi
+    }
+
+    while (( pos < len )); do
+        if [[ "${json:$pos:1}" == "{" ]]; then
+            pos=$((pos + 1))
+            parse_node
+        else
+            pos=$((pos + 1))
+        fi
+    done
+    echo "" 
+}
+
+# --- 4. Main Controller Route Selector ---
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    if [[ "$1" == "--to-ast" ]]; then
+        html_to_ast
+    elif [[ "$1" == "--to-html" ]]; then
+        ast_to_html
+    else
+        echo "HTML AST Processing Tool" >&2
+        echo "Usage:" >&2
+        echo "  HTML -> AST:  $0 --to-ast < file.html" >&2
+        echo "  AST -> HTML:  $0 --to-html < ast.json" >&2
+        exit 1
+    fi
+fi

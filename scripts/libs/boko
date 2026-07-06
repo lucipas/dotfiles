@@ -1,0 +1,15 @@
+bookmarker > /dev/null
+
+# 1. Let fzf select the file from your bookmarks directory
+selected_file=$(fzf -d / --walker-root="$BOOKMARKER/toolbar" --preview "echo {}" --with-nth "-2,-1")
+# Update the files
+
+
+# 2. Extract the line containing the URL
+if [ -n "$selected_file" ]; then
+    line=$(grep "URL" "$selected_file")
+    # 3. Cleanly extract the URL whether it uses "|" or " " or ":"
+    # This matches anything looking like http:// or https:// to the end of the line
+    url=$(echo "$line" |  grep -o 'https\?://[^[:space:]]*')
+    $BROWSER "$url" &
+fi

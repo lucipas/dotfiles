@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+
+set -e
+
+# --- Configuration ---
+INPUT_DIR="$HOME/Desktop/Firefox_Bookmarks"
+NEW_DB="./rebuilt_places.db"
+
+if [ ! -d "$INPUT_DIR" ]; then
+    echo "Error: Input directory $INPUT_DIR does not exist."
+    exit 1
+fi
+
+# --- Initialize Fresh Database Schema ---
+echo "🗄️ Initializing fresh places.db schema..."
+rm -f "$NEW_DB"
+
+sqlite3 "$NEW_DB" <<EOF
+CREATE TABLE moz_places (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, 
+    url TEXT UNIQUE, 
+    title TEXT
+);
+CREATE TABLE moz_bookmarks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, 
+    type INTEGER, 
+    fk INTEGER, 
+    parent INTEGER, 
+    title TEXT
+);
+-- Insert standard Firefox root folders
+INSERT INTO moz_bookmarks (id, type, fk, parent, title) VALUES (1, 2, NULL, 0, 'places');
+INSERT INTO moz_bookmarks (id, type, fk, parent, title) VALUES (2, 2, NULL, 1, 'menu');
+INSERT INTO moz_bookmarks (id, type, fk, parent, title) VALUES (3, 2, NULL, 1, 'toolbar');
+INSERT INTO moz_bookmarks (id, type, fk, parent, title) VALUES (5, 2, NULL, 1, 'unfiled');
+EOF
+
+# --- Helper Functions for Database Mapping ---
+
+# Function to find or create a folder path in the DB and return its ID
+ensure_folder_path() {
+    local pure_path="$1"
+    IFS='/' read -r -a segments <<< "$pure_path"
+    
+    # Start at the 'menu' root folder (ID 2). Adjust to 3 for 'toolbar' if preferred.
+    local current_parent=2 
+
+    for segment in "${segments[@]}"; do
+        [ -z "$segment" ] && continue
+        
+        # Check if this subfolder already exists under the current parent
+        local exists
+        exists=$(sqlite3 "$NEW_DB" "SELECT id FROM moz_bookmarks WHERE parent='$current_parent' AND title='$segment' AND type=2;")
+        
+        if [ -n "$exists" ]; then
+            current_parent="$exists"
+        else
+            # Create the folder (type 2 = folder)
+            sqlite3 "$NEW_DB" "INSERT INTO moz_bookmarks (type, parent, title) VALUES (2, '$current_parent', '$segment');"
+            current_parent=$(sqlite3 "$NEW_DB" "SELECT last_insert_rowid();")
+        fi
+    done
+    echo "$current_parent"
+}
+
+# --- Main Traversal Loop ---
+echo "🌲 Scanning file system and rebuilding database..."
+
+# Find all .url files recursively
+find "$INPUT_DIR" -type f -name "*.url" | while read -r file_path; do
+    # Get relative path from the root input directory
+    rel_path="${file_path#$INPUT_DIR/}"
+    
+    # Extract folder path and filename
+    dir_part=$(dirname "$rel_path")
+    file_part=$(basename "$rel_path")
+    
+    # Clean bookmark title (remove trailing .url extension)
+    bookmark_title="${file_part%.url}"
+    
+    # Extract URL from the .url file format (handling Windows CRLF line endings safely)
+    url=$(grep -i '^URL=' "$file_path" | head -n 1 | sed 's/^URL=//' | tr -d '\r')
+    
+    if [ -z "$url" ]; then
+        echo "⚠️ Skipping invalid shortcut: $file_path"
+        continue
+    fi
+    
+    # 1. Resolve/Create the folder architecture
+    if [ "$dir_part" = "." ]; then
+        folder_id=2 # Put directly in Bookmarks Menu root if it's in the root folder
+    else
+        folder_id=$(ensure_folder_path "$dir_part")
+    fi
+    
+    # 2. Insert into moz_places (ignore if URL already exists, get existing ID)
+    sqlite3 "$NEW_DB" "INSERT OR IGNORE INTO moz_places (url, title) VALUES ('$url', '$bookmark_title');"
+    place_id=$(sqlite3 "$NEW_DB" "SELECT id FROM moz_places WHERE url='$url';")
+    
+    # 3. Create the actual bookmark entry (type 1 = bookmark item)
+    echo "📥 Importing: $dir_part -> $bookmark_title"
+    sqlite3 "$NEW_DB" "INSERT INTO moz_bookmarks (type, fk, parent, title) VALUES (1, '$place_id', '$folder_id', '$bookmark_title');"
+done
+
+echo "✅ Success! Rebuilt database saved to: $NEW_DB"

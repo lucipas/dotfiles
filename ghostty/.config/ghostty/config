@@ -1,0 +1,14 @@
+# -----------------------------------------------------------------------------
+# Ghostty Configuration File
+# -----------------------------------------------------------------------------
+
+# FONTS #
+font-family = "JetBrains Mono Nerd Font"
+
+clipboard-read = allow
+clipboard-write = allow
+
+background-opacity = .75
+
+link-previews = true
+

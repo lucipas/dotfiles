@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+
+set -e
+
+# --- Configuration ---
+PLACES_DB="$HOME/.config/mozilla/firefox/lecsedfp.dev-edition-default/places.sqlite"
+OUTPUT_DIR="$HOME/Desktop/bm"
+TEMP_DB="/tmp/places_copy.db"
+# A temporary staging directory for the current snapshot
+STAGING_DIR="/tmp/firefox_bookmarks_staging"
+
+rm -rf $STAGING_DIR
+
+# --- Validation ---
+if [ ! -f "$PLACES_DB" ]; then
+    echo "Error: places.db not found at $PLACES_DB"
+    exit 1
+fi
+
+# Clean or create a fresh staging directory
+rm -rf "$STAGING_DIR"
+mkdir -p "$STAGING_DIR"
+
+echo "🔄 Copying places.db to avoid database locks..."
+cp "$PLACES_DB" "$TEMP_DB"
+
+echo "🌿 Extracting and mapping bookmark structure..."
+
+sqlite3 "$TEMP_DB" "
+WITH RECURSIVE FolderHierarchy AS (
+    SELECT id, parent, title, CAST(title AS TEXT) AS full_path
+    FROM moz_bookmarks
+    WHERE type = 2 AND parent = 1
+    UNION ALL
+    SELECT b.id, b.parent, b.title, fh.full_path || '/' || b.title
+    FROM moz_bookmarks b
+    JOIN FolderHierarchy fh ON b.parent = fh.id
+    WHERE b.type = 2
+)
+SELECT fh.full_path, b.title, p.url
+FROM moz_bookmarks b
+JOIN FolderHierarchy fh ON b.parent = fh.id
+JOIN moz_places p ON b.fk = p.id
+WHERE b.type = 1;
+" | while IFS='|' read -r folder_path bookmark_title url; do
+
+    safe_folder=$(echo "$folder_path" | tr ':*?\"<>|' '_')
+    safe_title=$(echo "$bookmark_title" | tr '/:*?\"<>|' '_')
+    safe_title=$(echo "$safe_title" | sed 's/[ .]*$//')
+
+    [ -z "$safe_title" ] && safe_title="Untitled_Bookmark"
+    [ -z "$url" ] && continue
+
+    # Write to STAGING instead of the direct desktop output
+    target_dir="$STAGING_DIR/$safe_folder"
+    mkdir -p "$target_dir"
+    shortcut_file="$target_dir/$safe_title.url"
+    
+    cat <<EOF > "$shortcut_file"
+[InternetShortcut]
+URL=$url
+EOF
+done
+
+# --- Sync & Delete Handling ---
+echo "🔄 Syncing changes and removing deleted bookmarks..."
+echo "$STAGING_DIR/ $OUTPUT_DIR/"
+mkdir -p "$OUTPUT_DIR"
+# --delete forces rsync to remove files in OUTPUT_DIR that no longer exist in STAGING_DIR
+rsync -a --delete "$STAGING_DIR/" "$OUTPUT_DIR/"
+
+# --- Cleanup ---
+rm -f "$TEMP_DB"
+rm -rf "$STAGING_DIR"
+echo "✅ Done! Your Firefox bookmarks are perfectly synced to $OUTPUT_DIR"
