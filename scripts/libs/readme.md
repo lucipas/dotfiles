@@ -11,3 +11,6 @@ converts the directory format to a `places.sqlite`  file
 
 ### walken
 A HTML AST utility.
+
+### quarkifty
+qr-ifies my bookmarks
